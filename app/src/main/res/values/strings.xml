@@ -91,4 +91,15 @@
     <string name="chip_shizuku">Shizuku</string>
     <string name="chip_overlay">悬浮窗</string>
     <string name="chip_fallback">系统设置</string>
+
+    <!-- v1.3.0 锁定方案切换 -->
+    <string name="section_scheme">锁定方案</string>
+    <string name="scheme_auto">自动</string>
+    <string name="scheme_shizuku">系统级</string>
+    <string name="scheme_overlay">悬浮窗</string>
+    <string name="scheme_hint_auto">按可用能力自动选择：Shizuku → 悬浮窗 → 系统设置</string>
+    <string name="scheme_hint_shizuku">强制走系统级（需 Shizuku）：忽略应用自带方向声明</string>
+    <string name="scheme_hint_overlay">强制走悬浮窗（需悬浮窗权限）：不依赖 Shizuku</string>
+    <string name="toast_scheme_saved">已切换到「%1$s」方案</string>
+    <string name="toast_scheme_switched">已切换到「%1$s」并重新锁定</string>
 </resources>

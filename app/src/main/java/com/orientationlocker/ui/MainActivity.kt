@@ -51,6 +51,10 @@ class MainActivity : Activity() {
     private lateinit var settingsState: TextView
     private lateinit var settingsAction: TextView
     private lateinit var unlockButton: TextView
+    private lateinit var schemeAuto: TextView
+    private lateinit var schemeShizuku: TextView
+    private lateinit var schemeOverlay: TextView
+    private lateinit var schemeHint: TextView
     private lateinit var pageContent: View
 
     /** rotation → 方格。选中态靠 View.isSelected 驱动三套 selector。 */
@@ -69,7 +73,8 @@ class MainActivity : Activity() {
         val locked: Boolean,
         val mode: LockStateRepository.Mode,
         val rotation: Int,
-        val ignoresApp: Boolean
+        val ignoresApp: Boolean,
+        val scheme: LockStateRepository.Scheme
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,6 +121,10 @@ class MainActivity : Activity() {
         settingsState = findViewById(R.id.settingsState)
         settingsAction = findViewById(R.id.settingsAction)
         unlockButton = findViewById(R.id.unlockButton)
+        schemeAuto = findViewById(R.id.schemeAuto)
+        schemeShizuku = findViewById(R.id.schemeShizuku)
+        schemeOverlay = findViewById(R.id.schemeOverlay)
+        schemeHint = findViewById(R.id.schemeHint)
 
         tiles[Rotations.PORTRAIT] = findViewById(R.id.tilePortrait)
         tiles[Rotations.LANDSCAPE] = findViewById(R.id.tileLandscape)
@@ -140,6 +149,12 @@ class MainActivity : Activity() {
             tile.pressable(0.96f)
             tile.setOnClickListener { applyLock(rotation) }
         }
+        schemeAuto.pressable(0.97f)
+        schemeAuto.setOnClickListener { onSchemeSelected(LockStateRepository.Scheme.AUTO) }
+        schemeShizuku.pressable(0.97f)
+        schemeShizuku.setOnClickListener { onSchemeSelected(LockStateRepository.Scheme.SHIZUKU) }
+        schemeOverlay.pressable(0.97f)
+        schemeOverlay.setOnClickListener { onSchemeSelected(LockStateRepository.Scheme.OVERLAY) }
         unlockButton.pressable(0.98f)
         unlockButton.setOnClickListener { applyUnlock() }
     }
@@ -227,7 +242,8 @@ class MainActivity : Activity() {
             locked = manager.isLocked(),
             mode = manager.activeMode(),
             rotation = manager.currentRotation(),
-            ignoresApp = manager.ignoresAppOrientation()
+            ignoresApp = manager.ignoresAppOrientation(),
+            scheme = manager.scheme()
         )
     }
 
@@ -238,6 +254,7 @@ class MainActivity : Activity() {
 
         renderStatusCard(s, previous)
         renderPermissions(s)
+        renderScheme(s)
         renderTiles(s)
     }
 
@@ -312,8 +329,21 @@ class MainActivity : Activity() {
         settingsAction.alpha = if (s.canWrite) 0.55f else 1f
     }
 
-    private fun renderTiles(s: Status) {
-        tiles.forEach { (rotation, tile) ->
+    /** 渲染方案分段按钮：选中态 + 说明文案。 */
+    private fun renderScheme(s: Status) {
+        schemeAuto.isSelected = s.scheme == LockStateRepository.Scheme.AUTO
+        schemeShizuku.isSelected = s.scheme == LockStateRepository.Scheme.SHIZUKU
+        schemeOverlay.isSelected = s.scheme == LockStateRepository.Scheme.OVERLAY
+        schemeHint.text = getString(
+            when (s.scheme) {
+                LockStateRepository.Scheme.AUTO -> R.string.scheme_hint_auto
+                LockStateRepository.Scheme.SHIZUKU -> R.string.scheme_hint_shizuku
+                LockStateRepository.Scheme.OVERLAY -> R.string.scheme_hint_overlay
+            }
+        )
+    }
+
+    private fun renderTiles(s: Status) {        tiles.forEach { (rotation, tile) ->
             val selected = s.locked && s.rotation == rotation
             if (tile.isSelected != selected) {
                 tile.isSelected = selected
@@ -389,6 +419,65 @@ class MainActivity : Activity() {
             toast(getString(R.string.toast_no_settings_page), Toast.LENGTH_SHORT)
         }
     }
+
+    /**
+     * 切换锁定方案。
+     *
+     * 若当前已锁定：先彻底释放旧路径（thaw / 移除悬浮窗），再按新方案重锁同一方向。
+     * 这样切换完成后可直接去目标 App 观察，不必手动解锁再锁，A/B 对比更顺手。
+     */
+    private fun onSchemeSelected(scheme: LockStateRepository.Scheme) {
+        // 即时反馈，避免跨进程重锁期间界面"没反应"
+        schemeAuto.isSelected = scheme == LockStateRepository.Scheme.AUTO
+        schemeShizuku.isSelected = scheme == LockStateRepository.Scheme.SHIZUKU
+        schemeOverlay.isSelected = scheme == LockStateRepository.Scheme.OVERLAY
+        schemeHint.text = getString(
+            when (scheme) {
+                LockStateRepository.Scheme.AUTO -> R.string.scheme_hint_auto
+                LockStateRepository.Scheme.SHIZUKU -> R.string.scheme_hint_shizuku
+                LockStateRepository.Scheme.OVERLAY -> R.string.scheme_hint_overlay
+            }
+        )
+
+        submit {
+            val wasLocked = manager.isLocked()
+            val rotation = manager.currentRotation()
+            manager.setScheme(scheme)
+
+            if (!wasLocked) {
+                runOnUiThread {
+                    toast(getString(R.string.toast_scheme_saved, schemeLabel(scheme)), Toast.LENGTH_SHORT)
+                    refreshStatus()
+                }
+                return@submit
+            }
+
+            // 已锁定：先释放旧路径的残留，再按新方案重锁。
+            // 走 releasePath 而非 unlock：保留锁定意图与自动旋转快照，
+            // 也避开 stopService 与 startForegroundService 的竞态。
+            manager.releasePath()
+            val outcome = manager.lock(rotation)
+            runOnUiThread {
+                when (outcome) {
+                    is LockManager.Outcome.Success ->
+                        toast(getString(R.string.toast_scheme_switched, schemeLabel(scheme)), Toast.LENGTH_SHORT)
+                    is LockManager.Outcome.Failed ->
+                        toast(outcome.reason, Toast.LENGTH_LONG)
+                    is LockManager.Outcome.Unavailable ->
+                        toast(getString(R.string.toast_need_permission), Toast.LENGTH_LONG)
+                }
+                refreshStatus()
+            }
+        }
+    }
+
+    private fun schemeLabel(scheme: LockStateRepository.Scheme): String = getString(
+        when (scheme) {
+            LockStateRepository.Scheme.AUTO -> R.string.scheme_auto
+            LockStateRepository.Scheme.SHIZUKU -> R.string.scheme_shizuku
+            LockStateRepository.Scheme.OVERLAY -> R.string.scheme_overlay
+        }
+    )
 
     private fun applyLock(rotation: Int) {
         // 先给出即时反馈，避免等待跨进程调用期间界面"没反应"

@@ -549,3 +549,62 @@ Window{... u0 com.orientationlocker}
 4. 真正能让 App 按横屏重排的只有 `setIgnoreOrientationRequest(true)`（Android 11+，本项目 Shizuku 路径已支持）。Android 10 无此 API，非 root / 非 Xposed **无解**。
 
 > 证据：`docs/screenshots/ime-kugou-letterbox-half.jpg`（用户真机）、`docs/screenshots/ime-overlay-letterbox.png`（本轮 overlay 路径实测）、`docs/screenshots/ime-fixed-rotation-letterbox.png`（Shizuku 路径实测）。探针源码与 APK 见 `docs/probes/`。
+
+## 十三、v1.3.1：悬浮窗锁定失败 / 解锁卡横屏（两个真实缺陷）
+
+v1.3.0 加入「锁定方案」切换后，真机反馈「悬浮窗锁定失败」。在 Android 10 模拟器（API 29）上复现并定位到两个缺陷。
+
+### 13.1 缺陷一：窗口刚加上就被自己拆掉
+
+**现象**：点「横屏」后屏幕闪一下横过去又立刻弹回竖屏，overlay 窗口消失，日志无异常。
+
+**根因**：`OverlayController.isAttached()` 原本用 `View.isAttachedToWindow` 判断窗口是否已添加。`WindowManager.addView()` 返回到 View 真正 attach 之间有 1~2 帧窗口期（软件渲染/低端机上可达数百毫秒）。锁定流程紧接着调用 `apply()`，此时 `isAttachedToWindow` 仍为 `false`，于是：
+
+```
+attach() 成功（窗口已入栈，屏幕开始转）
+  → apply() 检查 isAttached() == false → 直接 return false
+    → applyOverlay 判定失败 → detach() 把刚加上的窗口移除
+      → WMS 重算方向 → 屏幕弹回
+```
+
+日志中的痕迹是 `WindowManager: Screen frozen for +2s514ms due to AppWindowToken{...MainActivity}` 紧接 `Force clearing freeze`——屏幕转过又被打断。
+
+**修复**：
+
+1. 判据改为「是否持有视图引用」`view != null`。窗口被系统移除时 `onViewDetachedFromWindow` 仍会清空引用，所以识别失效窗口的能力没有丢失。
+2. `attach(context, rotation)` 改为**入栈即带方向**（`newParams(rotation)`），一次 `addView` 完成「挂窗口 + 声明方向」，不再依赖随后的 `updateViewLayout`。
+3. `apply()` 失败时退回「拆掉重建」，用带方向的新窗口重新入栈。
+
+### 13.2 缺陷二：解锁后卡在横屏
+
+**现象**：解锁后 overlay 窗口与服务都已干净移除，但 `mCurrentRotation` 仍是 `ROTATION_90`，`Settings.System.USER_ROTATION` 变成 `1`。
+
+**根因**：Android 在「自动旋转关闭」状态下，会把**当前** rotation 回写进 `USER_ROTATION`。原来的解锁顺序是「直接移除窗口 → 尝试恢复设置」，窗口一撤，系统就用这一刻的横屏值覆盖掉用户原来的竖屏值。若 App 没有 `WRITE_SETTINGS`，事后完全无法改回（模拟器日志 `no WRITE_SETTINGS, skip restore` 即此情形）。
+
+**修复**：解锁时先让窗口把方向切回锁定前的值，等屏幕真正转回去（500 ms）再移除窗口，让系统回写的是正确值：
+
+```
+apply(originalUserRotation) → 等待旋转稳定 → stop 服务 → detach
+```
+
+这条路径**不需要任何额外权限**，纯靠 overlay 自身完成。
+
+### 13.3 其他修正
+
+| 修正 | 说明 |
+|---|---|
+| 切换方案不再走 `unlock()` | 新增 `LockManager.releasePath()`：只释放当前路径，不清锁定意图、不动快照，避开 `stopService` 与 `startForegroundService` 的竞态 |
+| 先落盘意图再启动服务 | `applyOverlay` 中把 `repo.lockedRotation/activeMode` 写在 `OverlayLockService.start()` 之前，避免服务 `onCreate` 读到旧状态而空转 |
+| 失败原因可追溯 | 新增 `OverlayController.lastError`，把 `addView`/`updateViewLayout` 抛出的真实异常带进 toast，国产 ROM 的「后台弹出界面」管控可以直接看出来 |
+
+### 13.4 实测结果（Android 10 模拟器，API 29）
+
+| 用例 | 结果 |
+|---|---|
+| 悬浮窗方案锁横屏 | `mFixedToUserRotation=false`、`mCurrentRotation=ROTATION_90`、`ty=APPLICATION_OVERLAY or=SCREEN_ORIENTATION_LANDSCAPE`、`(1x1)` ✅ |
+| 锁定 8 秒后稳定性 | 仍 `ROTATION_90`，前台服务 `isForeground=true` ✅ |
+| 悬浮窗 → 自动 切换方案 | 方向不跳，overlay 窗口重建后继续生效 ✅ |
+| 解锁（第 1 轮） | `USER_ROTATION=0`、`ROTATION_0`、overlay=0、服务=0 ✅ |
+| 解锁（第 2 轮，重复） | 同上 ✅ |
+
+> 注意：模拟器未授予 `WRITE_SETTINGS`，两轮解锁均走「无权限」分支，仍能正确回到竖屏——证明 13.2 的修复不依赖该权限。

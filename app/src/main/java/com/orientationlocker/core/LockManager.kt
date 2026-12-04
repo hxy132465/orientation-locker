@@ -38,11 +38,23 @@ class LockManager(context: Context) {
         data class Failed(val reason: String) : Outcome()
     }
 
-    /** 当前是否有可用路径。 */
-    fun hasUsablePath(): Boolean =
-        ShizukuHelper.isReady() ||
-            OverlayController.canDraw(appContext) ||
-            FallbackController.canWrite(appContext)
+    /** 当前是否有可用路径（按用户所选方案判定）。 */
+    fun hasUsablePath(): Boolean = when (repo.scheme) {
+        LockStateRepository.Scheme.SHIZUKU -> ShizukuHelper.isReady()
+        LockStateRepository.Scheme.OVERLAY -> OverlayController.canDraw(appContext)
+        LockStateRepository.Scheme.AUTO ->
+            ShizukuHelper.isReady() ||
+                OverlayController.canDraw(appContext) ||
+                FallbackController.canWrite(appContext)
+    }
+
+    /** 当前选择的锁定方案。 */
+    fun scheme(): LockStateRepository.Scheme = repo.scheme
+
+    /** 修改锁定方案（只改意图，不触发重新锁定；重新锁定由 UI 层决定）。 */
+    fun setScheme(scheme: LockStateRepository.Scheme) {
+        repo.scheme = scheme
+    }
 
     /**
      * 锁定到指定方向。
@@ -57,6 +69,10 @@ class LockManager(context: Context) {
             repo.originalAutoRotate = FallbackController.readAutoRotate(appContext)
             repo.originalUserRotation = FallbackController.readUserRotation(appContext)
             repo.hasAutoRotateSnapshot = true
+            android.util.Log.i(
+                "LockMgr",
+                "snapshot ar=${repo.originalAutoRotate} ur=${repo.originalUserRotation} scheme=${repo.scheme}"
+            )
         }
 
         // 2. 依次尝试 Shizuku → 悬浮窗 → 系统设置
@@ -70,8 +86,17 @@ class LockManager(context: Context) {
         return outcome
     }
 
-    /** 按优先级尝试各条生效路径。 */
+    /** 按用户所选方案尝试生效路径。 */
     private fun applyLock(rotation: Int): Outcome {
+        // 强制方案：只走指定路径，失败直接报错，绝不静默降级——
+        // 否则真机 A/B 对比时你以为在测 A，实际跑的是 B。
+        when (repo.scheme) {
+            LockStateRepository.Scheme.SHIZUKU -> return applyShizukuOnly(rotation)
+            LockStateRepository.Scheme.OVERLAY -> return applyOverlayOnly(rotation)
+            LockStateRepository.Scheme.AUTO -> Unit
+        }
+
+        // ---- 自动模式：原优先级降级逻辑 ----
         // 1. Shizuku：系统级、不产生常驻组件，最省资源
         if (ShizukuHelper.isReady()) {
             when (val r = RotationController.freezeRotation(rotation)) {
@@ -110,11 +135,69 @@ class LockManager(context: Context) {
         )
     }
 
+    /** 强制 Shizuku 路径。未就绪或调用失败都直接返回失败，不降级。 */
+    private fun applyShizukuOnly(rotation: Int): Outcome {
+        if (!ShizukuHelper.isReady()) {
+            return Outcome.Failed("该方案需要 Shizuku：请先连接服务并授权")
+        }
+        return when (RotationController.freezeRotation(rotation)) {
+            is RotationController.Result.Success -> {
+                val ignore = RotationController.setIgnoreAppOrientation(true)
+                repo.ignoreAppOrientation = ignore is RotationController.Result.Success
+                repo.lockedRotation = rotation
+                repo.activeMode = LockStateRepository.Mode.SHIZUKU
+                repo.lastAppliedAt = System.currentTimeMillis()
+                Outcome.Success(LockStateRepository.Mode.SHIZUKU)
+            }
+            is RotationController.Result.Failure -> Outcome.Failed("Shizuku 锁定失败，请检查服务状态")
+        }
+    }
+
+    /** 强制悬浮窗路径。没有悬浮窗权限直接失败，不降级。 */
+    private fun applyOverlayOnly(rotation: Int): Outcome {
+        if (!OverlayController.canDraw(appContext)) {
+            return Outcome.Failed("该方案需要「显示在其他应用上层」权限")
+        }
+        return if (applyOverlay(rotation)) {
+            Outcome.Success(LockStateRepository.Mode.OVERLAY)
+        } else {
+            // 把 addView/updateViewLayout 抛出的真实异常带上——
+            // 国产 ROM 的「后台弹出界面」管控、窗口类型被禁等都只在这里看得出来。
+            val detail = OverlayController.lastError
+            Outcome.Failed(if (detail.isNullOrBlank()) "悬浮窗未生效，请重试" else "悬浮窗未生效（$detail）")
+        }
+    }
+
+    /**
+     * 只释放「当前生效路径」，不动用户意图与快照。
+     *
+     * 专供「切换方案」使用：切换时不能走 [unlock]，因为 unlock 会清掉锁定意图
+     * 并把自动旋转还原，紧接着 lock 又重新关闭一遍，中间那一瞬屏幕会跳方向；
+     * 更关键的是 unlock 里的 stopService 与随后的 startForegroundService 会撞车，
+     * 服务可能在新建后被旧的停止请求杀掉，保活就此丢失。
+     */
+    fun releasePath() {
+        if (ShizukuHelper.isReady()) {
+            RotationController.thawRotation()
+            if (repo.ignoreAppOrientation) {
+                RotationController.setIgnoreAppOrientation(false)
+            }
+        }
+        OverlayLockService.stop(appContext)
+        OverlayController.detach()
+        repo.activeMode = LockStateRepository.Mode.NONE
+        repo.ignoreAppOrientation = false
+    }
+
     /**
      * 解锁并恢复用户原始自动旋转状态。
      */
     fun unlock(): Outcome {
         val previousMode = repo.activeMode
+        android.util.Log.i(
+            "LockMgr",
+            "unlock start mode=$previousMode origUR=${repo.originalUserRotation} origAR=${repo.originalAutoRotate} hasSnap=${repo.hasAutoRotateSnapshot}"
+        )
 
         // 1. 先尝试解除 Shizuku 的旋转锁（无论上次走哪条路径都安全调用一次）
         if (ShizukuHelper.isReady()) {
@@ -125,7 +208,27 @@ class LockManager(context: Context) {
             }
         }
 
-        // 2. 悬浮窗路径：移除窗口并停掉保活服务，让进程立刻回落到普通优先级
+        // 2. 悬浮窗路径：先把窗口方向切回「锁定前的方向」，等屏幕真正转回去再移除。
+        //
+        //    为什么不能直接 detach：Android 在「自动旋转关闭」状态下，会把**当前**
+        //    的 rotation 回写进 Settings.System.USER_ROTATION。窗口一撤，系统就用
+        //    这一刻的横屏值覆盖掉用户原来的竖屏值，于是解锁后屏幕卡在横屏、
+        //    而且没有任何权限能改回来（没有 WRITE_SETTINGS 时尤其明显）。
+        //    先让窗口喊出原方向，屏幕转过去之后系统回写的就是正确值。
+        if (previousMode == LockStateRepository.Mode.OVERLAY &&
+            OverlayController.isAttached() &&
+            repo.hasAutoRotateSnapshot
+        ) {
+            OverlayController.apply(repo.originalUserRotation)
+            // 旋转动画 + WMS 稳定需要时间；这段在后台线程，不影响 UI
+            try {
+                Thread.sleep(ROTATE_SETTLE_MS)
+            } catch (t: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        // 3. 悬浮窗路径：移除窗口并停掉保活服务，让进程立刻回落到普通优先级
         if (previousMode == LockStateRepository.Mode.OVERLAY) {
             OverlayLockService.stop(appContext)
         }
@@ -139,8 +242,11 @@ class LockManager(context: Context) {
         ) {
             if (FallbackController.canWrite(appContext)) {
                 // 先还原 USER_ROTATION，再开自动旋转：顺序反了会在过渡瞬间闪一下错误方向
-                FallbackController.restoreUserRotation(appContext, repo.originalUserRotation)
-                FallbackController.restoreAutoRotate(appContext, repo.originalAutoRotate)
+                val okUr = FallbackController.restoreUserRotation(appContext, repo.originalUserRotation)
+                val okAr = FallbackController.restoreAutoRotate(appContext, repo.originalAutoRotate)
+                android.util.Log.i("LockMgr", "restore ur=${repo.originalUserRotation}->$okUr ar=${repo.originalAutoRotate}->$okAr")
+            } else {
+                android.util.Log.i("LockMgr", "no WRITE_SETTINGS, skip restore")
             }
         }
 
@@ -168,6 +274,29 @@ class LockManager(context: Context) {
         if (!repo.isLocked) return false
         val rotation = repo.lockedRotation
         if (!Rotations.isValid(rotation)) return false
+
+        // 强制方案：恢复时也必须走同一条路，绝不能因为「另一条路恰好可用」就偷偷换掉，
+        // 否则用户重启后测的其实是另一个方案，A/B 结论失效。
+        when (repo.scheme) {
+            LockStateRepository.Scheme.SHIZUKU -> {
+                if (!ShizukuHelper.isReady()) return false
+                val r = RotationController.freezeRotation(rotation)
+                if (r !is RotationController.Result.Success) return false
+                val ignore = RotationController.setIgnoreAppOrientation(true)
+                repo.ignoreAppOrientation = ignore is RotationController.Result.Success
+                repo.activeMode = LockStateRepository.Mode.SHIZUKU
+                repo.lastAppliedAt = System.currentTimeMillis()
+                return true
+            }
+            LockStateRepository.Scheme.OVERLAY -> {
+                if (!OverlayController.canDraw(appContext)) return false
+                if (repo.activeMode == LockStateRepository.Mode.OVERLAY &&
+                    OverlayController.isAttached()
+                ) return true
+                return applyOverlay(rotation)
+            }
+            LockStateRepository.Scheme.AUTO -> Unit
+        }
 
         // Shizuku 可用时优先走系统级（不占常驻内存）
         if (ShizukuHelper.isReady()) {
@@ -215,19 +344,23 @@ class LockManager(context: Context) {
      */
     private fun applyOverlay(rotation: Int): Boolean {
         if (!OverlayController.canDraw(appContext)) return false
-        if (!OverlayController.attach(appContext)) return false
+        // 带方向入栈：一次 addView 就完成「挂窗口 + 声明方向」，不依赖后续 update
+        if (!OverlayController.attach(appContext, rotation)) return false
         if (!OverlayController.apply(rotation)) {
             OverlayController.detach()
             return false
         }
 
-        OverlayLockService.start(appContext, rotation)
-        FallbackController.lock(appContext, rotation)
-
+        // 先落盘意图再启动服务：服务的 onCreate 会读 repo.isLocked 决定是否
+        // 立即 startForeground + 重建窗口。顺序反了，冷启动时 onCreate 读到旧状态
+        // 会空转，全靠 onStartCommand 补救，前台服务 5s 超时风险随之升高。
         repo.lockedRotation = rotation
         repo.activeMode = LockStateRepository.Mode.OVERLAY
         repo.ignoreAppOrientation = true
         repo.lastAppliedAt = System.currentTimeMillis()
+
+        OverlayLockService.start(appContext, rotation)
+        FallbackController.lock(appContext, rotation)
         return true
     }
 
@@ -240,5 +373,10 @@ class LockManager(context: Context) {
             repo.lastAppliedAt = System.currentTimeMillis()
         }
         return ok
+    }
+
+    private companion object {
+        /** 解锁时先让窗口把屏幕转回原方向，再移除；这段等待是必要的代价。 */
+        const val ROTATE_SETTLE_MS = 500L
     }
 }

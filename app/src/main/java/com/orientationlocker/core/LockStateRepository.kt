@@ -66,6 +66,22 @@ class LockStateRepository(context: Context) {
         get() = prefs.getBoolean(KEY_IGNORE_APP_ORIENTATION, false)
         set(value) = prefs.edit().putBoolean(KEY_IGNORE_APP_ORIENTATION, value).apply()
 
+    /**
+     * 用户显式选择的锁定方案。
+     *
+     * [Scheme.AUTO] 保持原有「按能力自动降级」行为（Shizuku → 悬浮窗 → 系统设置）；
+     * [Scheme.SHIZUKU] / [Scheme.OVERLAY] 强制只走指定路径，失败即报错、不做降级。
+     *
+     * 强制模式的意义：真机 A/B 对比时，若允许静默降级，用户以为在测方案 A，
+     * 实际跑的却是方案 B，实测结论会失真。宁可报错，也不替用户换路。
+     */
+    var scheme: Scheme
+        get() {
+            val raw = prefs.getString(KEY_SCHEME, Scheme.AUTO.name) ?: Scheme.AUTO.name
+            return runCatching { Scheme.valueOf(raw) }.getOrDefault(Scheme.AUTO)
+        }
+        set(value) = prefs.edit().putString(KEY_SCHEME, value.name).apply()
+
     val isLocked: Boolean
         get() = Rotations.isLocked(lockedRotation)
 
@@ -99,6 +115,18 @@ class LockStateRepository(context: Context) {
         FALLBACK
     }
 
+    /** 用户选择的锁定方案（决定 [com.orientationlocker.core.LockManager] 走哪条路径）。 */
+    enum class Scheme {
+        /** 自动：Shizuku → 悬浮窗 → 系统设置，逐级降级 */
+        AUTO,
+
+        /** 强制 Shizuku 系统级（freezeRotation + 忽略应用方向请求） */
+        SHIZUKU,
+
+        /** 强制悬浮窗接管（1×1 overlay 的 screenOrientation） */
+        OVERLAY
+    }
+
     private companion object {
         const val PREFS_NAME = "orientation_lock_state"
         const val KEY_LOCKED_ROTATION = "locked_rotation"
@@ -108,5 +136,6 @@ class LockStateRepository(context: Context) {
         const val KEY_ORIGINAL_USER_ROTATION = "original_user_rotation"
         const val KEY_LAST_APPLIED = "last_applied_at"
         const val KEY_IGNORE_APP_ORIENTATION = "ignore_app_orientation"
+        const val KEY_SCHEME = "lock_scheme"
     }
 }

@@ -252,6 +252,47 @@
                 android:textColor="@color/accent_text" />
         </LinearLayout>
 
+        <!-- 锁定方案：A/B 实测用，强制指定走哪条路径 -->
+        <TextView
+            style="@style/Text.Section"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/gap_section"
+            android:text="@string/section_scheme" />
+
+        <LinearLayout
+            android:id="@+id/schemeRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/gap_item"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/schemeAuto"
+                style="@style/SchemeOption"
+                android:text="@string/scheme_auto" />
+
+            <TextView
+                android:id="@+id/schemeShizuku"
+                style="@style/SchemeOption"
+                android:layout_marginStart="8dp"
+                android:text="@string/scheme_shizuku" />
+
+            <TextView
+                android:id="@+id/schemeOverlay"
+                style="@style/SchemeOption"
+                android:layout_marginStart="8dp"
+                android:text="@string/scheme_overlay" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/schemeHint"
+            style="@style/Text.Caption"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/scheme_hint_auto" />
+
         <TextView
             style="@style/Text.Section"
             android:layout_width="wrap_content"

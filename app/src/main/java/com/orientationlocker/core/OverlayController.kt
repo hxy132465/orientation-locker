@@ -46,6 +46,14 @@ object OverlayController {
     private var params: WindowManager.LayoutParams? = null
     private var wm: WindowManager? = null
 
+    /** 最近一次失败的真实原因，供 UI 原样展示，避免「失败了但不知道为什么」。 */
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    /** applicationContext，仅用于窗口重建；不持有 Activity，不会泄漏。 */
+    private var appContextRef: Context? = null
+
     /** 是否有权绘制悬浮窗（用户在系统设置里授予「显示在其他应用上层」）。 */
     fun canDraw(context: Context): Boolean = try {
         Settings.canDrawOverlays(context)
@@ -53,30 +61,50 @@ object OverlayController {
         false
     }
 
-    /** 窗口当前是否已挂到 WindowManager 上。 */
-    fun isAttached(): Boolean = view?.isAttachedToWindow == true
+    /**
+     * 窗口当前是否已由我们添加。
+     *
+     * 判据是「持有视图引用」而非 `isAttachedToWindow`：`addView` 返回到 View 真正
+     * attach 之间有 1~2 帧窗口期（低速设备/软件渲染上可达数百毫秒），用它判断会
+     * 在这段空档里误判为「窗口不存在」，进而把刚加上的窗口拆掉——实测现象就是
+     * 屏幕刚转过去又弹回原位。
+     *
+     * 窗口被系统移除时 `onViewDetachedFromWindow` 会同步清空引用，所以这个判据
+     * 依然能识别「窗口已失效」的情况。
+     */
+    fun isAttached(): Boolean = view != null
 
     /**
-     * 添加接管窗口。已在则直接返回 true（幂等）。
+     * 添加接管窗口。已在则直接更新方向（幂等）。
      *
-     * 同步完成：调用返回后窗口即已进入 WMS 的窗口栈，方向请求立即生效，
-     * 不需要等待服务回调，UI 可以马上读系统状态确认。
+     * @param rotation 目标方向；窗口在这一刻就带着方向入栈，避免「先加一个
+     *   UNSPECIFIED 的窗口、再 updateViewLayout」在部分 ROM 上不触发方向重算。
+     *
+     * 同步完成：调用返回后窗口即已进入 WMS 的窗口栈，方向请求立即生效。
      */
-    fun attach(context: Context): Boolean {
-        if (isAttached()) return true
-        if (!canDraw(context)) return false
-        return runOnUiThread(false) { attachInternal(context) }
+    fun attach(context: Context, rotation: Int = Rotations.AUTO): Boolean {
+        if (isAttached()) return apply(rotation)
+        if (!canDraw(context)) {
+            lastError = "未授予「显示在其他应用上层」权限"
+            return false
+        }
+        return runOnUiThread(false) { attachInternal(context, rotation) }
     }
 
-    private fun attachInternal(context: Context): Boolean {
-        if (isAttached()) return true
+    private fun attachInternal(context: Context, rotation: Int): Boolean {
+        if (isAttached()) return applyInternal(rotation)
         // 残留引用：窗口可能已被系统清理（例如服务被判 idle 后 WMS 移除了它），
         // 但 View 对象还在。此时必须先丢掉旧引用，否则 addView 会重复添加。
         if (view != null) detachInternal()
 
         val app = context.applicationContext
-        val manager = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
-        val lp = newParams()
+        appContextRef = app
+        val manager = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (manager == null) {
+            lastError = "取不到 WindowManager"
+            return false
+        }
+        val lp = newParams(rotation)
         val v = View(app)
 
         // 窗口被系统移除时（而非我们主动 detach），同步清空静态引用。
@@ -98,8 +126,13 @@ object OverlayController {
             view = v
             params = lp
             wm = manager
+            lastError = null
             true
         } catch (t: Throwable) {
+            // 真机上这一句是唯一能说清「为什么加不上」的证据：ROM 权限管控
+            // （国产系统的「后台弹出界面」）、窗口类型被禁、token 失效等，
+            // 都会在这里抛出不同的 message。
+            lastError = t.javaClass.simpleName + ": " + (t.message ?: "addView 失败")
             Log.w(TAG, "添加方向接管窗口失败", t)
             false
         }
@@ -113,7 +146,14 @@ object OverlayController {
      */
     fun apply(rotation: Int): Boolean {
         if (!isAttached()) return false
-        return runOnUiThread(false) { applyInternal(rotation) }
+        val ok = runOnUiThread(false) { applyInternal(rotation) }
+        if (ok) return true
+
+        // updateViewLayout 失败（部分 ROM 在窗口尺寸未变时直接抛异常）：
+        // 退回「拆掉重建」，用带方向的新窗口重新入栈，这条路径实测更稳。
+        Log.w(TAG, "更新方向失败，改为重建窗口")
+        runOnUiThread(Unit) { detachInternal() }
+        return runOnUiThread(false) { attachInternal(appContextRef ?: return@runOnUiThread false, rotation) }
     }
 
     private fun applyInternal(rotation: Int): Boolean {
@@ -124,8 +164,10 @@ object OverlayController {
         lp.screenOrientation = toScreenOrientation(rotation)
         return try {
             manager.updateViewLayout(v, lp)
+            lastError = null
             true
         } catch (t: Throwable) {
+            lastError = t.javaClass.simpleName + ": " + (t.message ?: "updateViewLayout 失败")
             Log.w(TAG, "更新窗口方向失败", t)
             false
         }
@@ -185,7 +227,7 @@ object OverlayController {
      * 参数组合来自实测验证过的最小侵入档位：
      * 不可触摸（不抢输入）、不可获焦（不干扰输入法）、锁屏也保持（避免解锁瞬间方向跳动）。
      */
-    private fun newParams(): WindowManager.LayoutParams {
+    private fun newParams(rotation: Int): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -204,8 +246,8 @@ object OverlayController {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
-            // 初始为「不指定」，锁定前不影响任何 App 的方向
-            screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            // 入栈即携带目标方向：实测比「先 UNSPECIFIED 再 update」更可靠
+            screenOrientation = toScreenOrientation(rotation)
         }
     }
 
