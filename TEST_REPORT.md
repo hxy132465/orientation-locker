@@ -516,3 +516,36 @@ Window{... u0 com.orientationlocker}
 4. 真机上若 Android 11+ 仍半屏，优先怀疑 ROM 方向策略或输入法自身适配，而非本 App 的锁定逻辑。
 
 **可行的临时绕过**：输入前用磁贴切到「自动旋转」解锁，竖屏打完字再锁回横屏；或改用支持横屏重排版的输入法。
+
+### 12.7 对照实测：Rotation 的 overlay 路径同样会 letterbox（2026-12-04）
+
+用户提出「最开始的 Rotation（com.pranavpandey.rotation）是直接填满屏幕的，貌似可以」，据此怀疑是不是我们的 Shizuku 路径选错了。本轮用 Android 10 模拟器（API 29）做了严格对照，**结论是 Rotation 的 overlay 路径并不能消除 letterbox**。
+
+**先看 Rotation 源码（dex 静态分析）**：
+
+| 检查项 | 结果 |
+|---|---|
+| 转屏手段 | 仅 1×1 透明 `TYPE_APPLICATION_OVERLAY` + `LayoutParams.screenOrientation`（`Lcr0.setOrientation` + `updateViewLayout`） |
+| `setIgnoreOrientationRequest` / `setFixedToUserRotation` / `freezeRotation` | 全部 0 命中 |
+| `Activity.setRequestedOrientation` | 仅 1 处，属 AdMob 广告 `AdOverlay`，与转屏无关 |
+| 改 `ActivityInfo.screenOrientation` / 强制 App 重排版 | 无 |
+
+即：Rotation 并不具备「让 App 按横屏重新排版」的能力，它和我们一样只能把 display 转到横屏。
+
+**再做真机对照**：构建严格探针 `LetterboxProbe`（`screenOrientation=portrait` + `resizeableActivity=false` + `match_parent`，模拟酷狗的兼容模式特征），在 Android 10 模拟器上分别用两条路径锁横屏，抓 `dumpsys window windows` 的窗口 frame：
+
+| 锁定路径 | 判定标志 | 探针窗口 frame | 结果 |
+|---|---|---|---|
+| Shizuku 等价命令 `cmd window set-fix-to-user-rotation enabled` | `mFixedToUserRotation=true` | `[657,0][1264,1080]`（宽 607px 竖条） | letterbox |
+| **1×1 overlay + `screenOrientation=LANDSCAPE`**（Rotation 的机制） | `mFixedToUserRotation=false`、`mCurrentRotation=ROTATION_90` | `[593,0][1201,1080]`（宽 608px 竖条） | **letterbox** |
+
+两条路径下探针 config 都是 `port`、`mRotation=ROTATION_90`，窗口都是居中约 600px 的竖条，截图（overlay 路径）与用户酷狗截图形态一致：中央竖条 + 两侧黑边。
+
+**结论**：
+
+1. **「填满屏幕」的观感不成立**。对声明 `resizeableActivity=false` 或按固定竖屏尺寸排版的 App，只要 display 被钉在横屏，WMS 就会给它 letterbox——**这与方向请求来自 Shizuku 还是 overlay 无关**，是 `ActivityRecord` 兼容模式的必然结果。
+2. Rotation 没有、也不可能有优于我们的手段：它在 Android 10 上同样靠 overlay 转 display，同样无法让这类 App 重排版。**换用 Rotation 解决不了键盘半屏。**
+3. 用户可能在**本身支持横屏重排版**的 App（如视频、浏览器）上看到过 Rotation「铺满」，那是因为那些 App 自己会按横屏 configuration layout，与锁定方式无关；换成酷狗这类固定竖屏 App 就会出现同样的竖条。
+4. 真正能让 App 按横屏重排的只有 `setIgnoreOrientationRequest(true)`（Android 11+，本项目 Shizuku 路径已支持）。Android 10 无此 API，非 root / 非 Xposed **无解**。
+
+> 证据：`docs/screenshots/ime-kugou-letterbox-half.jpg`（用户真机）、`docs/screenshots/ime-overlay-letterbox.png`（本轮 overlay 路径实测）、`docs/screenshots/ime-fixed-rotation-letterbox.png`（Shizuku 路径实测）。探针源码与 APK 见 `docs/probes/`。

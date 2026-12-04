@@ -48,16 +48,18 @@
 
 | 系统 / 路径 | 键盘半屏 |
 |---|---|
-| Android 10 + 任意路径（Shizuku / 悬浮窗 / 系统设置） | ❌ 无法避免，`setFixedToUserRotation` 不忽略 App 方向声明 |
+| Android 10 + 任意路径（Shizuku / 悬浮窗 / 系统设置） | ❌ 无法避免 |
 | Android 11+ + Shizuku | ✅ 通常可解，`setIgnoreOrientationRequest(true)` 让 App 按横屏重排版（需真机验证） |
 
-对照截图（早前简单 App 样本，键盘正常，仅作历史记录）：
+**关于「Rotation 能填满屏幕」**：实测证伪。Rotation 靠 1×1 overlay + `screenOrientation` 转 display，与我们 Shizuku 路径的唯一区别是 `mFixedToUserRotation` 标志不同；对声明 `resizeableActivity=false` 的 App（如酷狗），两条路径**都产生约 600px 的中央竖条 letterbox**。原因在 App 自己的兼容模式声明，与谁请求的方向无关；换用 Rotation 解决不了。实测对照见 `TEST_REPORT.md` 12.7。
 
 <p>
-  <img src="docs/screenshots/ime-baseline.png" width="200" align="top" />
-  <img src="docs/screenshots/ime-locked-portrait.png" width="330" align="top" />
-  <img src="docs/screenshots/ime-locked-settings.png" width="330" align="top" />
+  <img src="docs/screenshots/ime-kugou-letterbox-half.jpg" width="260" align="top" />
+  <img src="docs/screenshots/ime-overlay-letterbox.png" width="200" align="top" />
+  <img src="docs/screenshots/ime-fixed-rotation-letterbox.png" width="260" align="top" />
 </p>
+
+左：用户酷狗真机；中：overlay 路径探针；右：Shizuku 路径探针——三者都是中央竖条 + 两侧黑边。
 
 临时绕过：输入前用磁贴切「自动旋转」解锁，竖屏打完字再锁回横屏。
 
